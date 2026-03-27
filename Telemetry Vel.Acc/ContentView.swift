@@ -129,6 +129,9 @@ struct ContentView: View {
                     },
                     onDelete: { id in
                         motion.deleteSession(id)
+                    },
+                    onRename: { id, name in
+                        motion.renameSession(id, name: name)
                     }
                 )
             }
@@ -673,6 +676,10 @@ private struct SessionListView: View {
     let sessions: [SessionRecord]
     let onSelect: (SessionRecord) -> Void
     let onDelete: (UUID) -> Void
+    let onRename: (UUID, String) -> Void
+
+    @State private var renamingSession: SessionRecord?
+    @State private var renameText: String = ""
 
     var body: some View {
         NavigationStack {
@@ -688,11 +695,21 @@ private struct SessionListView: View {
                         ForEach(sessions) { session in
                             Button { onSelect(session) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(session.startDate.formatted(
+                                    Text(session.name ?? session.startDate.formatted(
                                         date: .abbreviated,
                                         time: .shortened
                                     ))
                                     .font(.headline)
+
+                                    // Always show the recorded date when a custom name is set
+                                    if session.name != nil {
+                                        Text(session.startDate.formatted(
+                                            date: .abbreviated,
+                                            time: .shortened
+                                        ))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    }
 
                                     HStack(spacing: 12) {
                                         Label(
@@ -718,6 +735,15 @@ private struct SessionListView: View {
                                 }
                             }
                             .tint(.primary)
+                            .swipeActions(edge: .leading) {
+                                Button {
+                                    renameText = session.name ?? ""
+                                    renamingSession = session
+                                } label: {
+                                    Label("Rename", systemImage: "pencil")
+                                }
+                                .tint(.blue)
+                            }
                         }
                         .onDelete { offsets in
                             offsets.forEach { onDelete(sessions[$0].id) }
@@ -727,6 +753,25 @@ private struct SessionListView: View {
             }
             .navigationTitle("Sessions")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("Rename Session", isPresented: .init(
+                get: { renamingSession != nil },
+                set: { if !$0 { renamingSession = nil } }
+            )) {
+                TextField("Session name", text: $renameText)
+                Button("Save") {
+                    if let id = renamingSession?.id {
+                        onRename(id, renameText)
+                    }
+                    renamingSession = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    renamingSession = nil
+                }
+            } message: {
+                if let session = renamingSession {
+                    Text(session.startDate.formatted(date: .abbreviated, time: .shortened))
+                }
+            }
         }
     }
 

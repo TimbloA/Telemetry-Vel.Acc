@@ -95,11 +95,11 @@ class MotionManager {
     private let sampleRate: Double = 50
 
     // Stroke detection
-    private let catchThreshold: Double = 1.5       // m/s²
-    private let recoveryThreshold: Double = -0.5   // m/s²
+    private let driveThreshold: Double = 1.5       // m/s² — acc must exceed this to confirm drive/catch
+    private let driveEndThreshold: Double = 0.3    // m/s² — drive is over once acc falls below this
     private let minStrokeDuration: Double = 1.0    // seconds (~60 spm max)
     private let maxStrokeDuration: Double = 4.0    // seconds (~15 spm min)
-    private let catchConfirmRequired: Int = 3      // consecutive samples above threshold
+    private let catchConfirmRequired: Int = 3      // consecutive samples above driveThreshold to confirm catch
     private let quietThreshold: Double = 0.3       // m/s²
     private let quietDurationSamples: Int = 100    // 2 seconds at 50 Hz
 
@@ -123,7 +123,8 @@ class MotionManager {
     private var lastTimestamp: TimeInterval?
 
     // Stroke detection state
-    private var wasBelow: Bool = false
+    private var wasInDrive: Bool = false   // acc has exceeded driveThreshold this stroke
+    private var driveEnded: Bool = false   // acc subsequently fell below driveEndThreshold
     private var catchConfirmCount: Int = 0
     private var quietSampleCount: Int = 0
 
@@ -179,7 +180,8 @@ class MotionManager {
         strokeCount = 0
         strokeStartTimestamp = nil
         lastTimestamp = nil
-        wasBelow = false
+        wasInDrive = false
+        driveEnded = false
         catchConfirmCount = 0
         quietSampleCount = 0
         headingLocked = false
@@ -215,22 +217,25 @@ class MotionManager {
     func stop() {
         motionManager.stopDeviceMotionUpdates()
 
-        // Finalize and save session
-        var session: SessionRecord?
-        processingQueue.addBarrierBlock { [self] in
-            guard var s = currentSession else { return }
-            s.endDate = Date()
-            session = s
-        }
-        processingQueue.waitUntilAllOperationsAreFinished()
+        // Drain the processing queue on a background thread so the main thread
+        // stays free to execute any pending DispatchQueue.main.async calls from
+        // finalizeStroke (stroke appends). Then dispatch back to main — the main
+        // queue is FIFO, so all stroke appends run before we read currentSession.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.processingQueue.waitUntilAllOperationsAreFinished()
 
-        if let session {
-            isRunning = false
-            currentSession = session
-            saveSession(session)
-            savedSessions.insert(session, at: 0)
-        } else {
-            isRunning = false
+            DispatchQueue.main.async {
+                guard var session = self.currentSession else {
+                    self.isRunning = false
+                    return
+                }
+                session.endDate = Date()
+                self.currentSession = session
+                self.isRunning = false
+                self.saveSession(session)
+                self.savedSessions.insert(session, at: 0)
+            }
         }
     }
 
@@ -354,7 +359,8 @@ class MotionManager {
             rawBuffer.removeAll(keepingCapacity: true)
             livePoints.removeAll(keepingCapacity: true)
             strokeStartTimestamp = timestamp
-            wasBelow = false
+            wasInDrive = false
+            driveEnded = false
             catchConfirmCount = 0
             quietSampleCount = 0
             integratedVelocity = 0
@@ -376,28 +382,47 @@ class MotionManager {
             rawBuffer.removeAll(keepingCapacity: true)
             livePoints.removeAll(keepingCapacity: true)
             strokeStartTimestamp = timestamp
-            wasBelow = false
+            wasInDrive = false
+            driveEnded = false
             catchConfirmCount = 0
             return
         }
 
         // --- Stroke detection ---
+        //
+        // Two-phase drive tracker — no negative acceleration required.
+        //
+        // Phase 1: mark that a drive has been seen (acc rose above driveThreshold).
+        // Phase 2: mark that the drive ended (acc fell back below driveEndThreshold).
+        // Only then do we look for the next catch, so a single drive pulse cannot
+        // trigger itself twice, and a well-run hull that never goes negative is handled.
 
-        if filteredAcc < recoveryThreshold {
-            wasBelow = true
-        }
-
-        if wasBelow && filteredAcc > catchThreshold {
-            catchConfirmCount += 1
-            if catchConfirmCount >= catchConfirmRequired
-                && strokeDuration >= minStrokeDuration
-            {
-                finalizeStroke()
-                wasBelow = false
+        if !wasInDrive {
+            if filteredAcc > driveThreshold {
+                wasInDrive = true
+            }
+        } else if !driveEnded {
+            if filteredAcc < driveEndThreshold {
+                driveEnded = true
                 catchConfirmCount = 0
             }
-        } else if filteredAcc <= catchThreshold {
-            catchConfirmCount = 0
+        }
+
+        if driveEnded {
+            if filteredAcc > driveThreshold {
+                catchConfirmCount += 1
+                if catchConfirmCount >= catchConfirmRequired
+                    && strokeDuration >= minStrokeDuration
+                {
+                    finalizeStroke()
+                    // We are now entering the next drive
+                    wasInDrive = true
+                    driveEnded = false
+                    catchConfirmCount = 0
+                }
+            } else {
+                catchConfirmCount = 0
+            }
         }
 
         // --- Live UI update (throttled, dispatched to main) ---
@@ -576,6 +601,13 @@ class MotionManager {
             .appendingPathComponent("\(id.uuidString).json")
         try? FileManager.default.removeItem(at: file)
         savedSessions.removeAll { $0.id == id }
+    }
+
+    func renameSession(_ id: UUID, name: String) {
+        guard let index = savedSessions.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        savedSessions[index].name = trimmed.isEmpty ? nil : trimmed
+        saveSession(savedSessions[index])
     }
 
     #else

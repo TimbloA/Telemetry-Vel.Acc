@@ -61,6 +61,7 @@ struct SessionRecord: Identifiable, Codable {
     let id: UUID
     let startDate: Date
     var endDate: Date?
+    var name: String?               // user-defined label; nil falls back to formatted date
     var strokes: [StrokeRecord]
 
     var strokeCount: Int { strokes.count }
